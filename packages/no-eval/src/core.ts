@@ -3597,9 +3597,18 @@ function fingerprintCallerRule(rule: ResolvedCallerAllowRule): string {
             : rule.pattern.flags
         }`;
   const typesArr = safeSetToArray(rule.types);
-  // Deterministic insertion-order-independent fingerprint using fixed canonical order
+  // Deterministic insertion-order-independent fingerprint without touching Array.prototype.sort
+  for (let i = 1; i < typesArr.length; i += 1) {
+    const current = typesArr[i];
+    let j = i - 1;
+    while (j >= 0 && typesArr[j] > current) {
+      defineIndexProperty(typesArr, j + 1, typesArr[j]);
+      j -= 1;
+    }
+    defineIndexProperty(typesArr, j + 1, current);
+  }
   let typeMask = "";
-  for (let i = 0; i < typesArr.length; i++) {
+  for (let i = 0; i < typesArr.length; i += 1) {
     if (i > 0) typeMask += ",";
     typeMask += typesArr[i];
   }

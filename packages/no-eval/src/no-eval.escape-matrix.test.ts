@@ -1762,6 +1762,37 @@ describe("no-eval exhaustive escape matrix", () => {
       expect(policyRes.stdout.trim()).toBe("POLICY_DOWNGRADE_CAUGHT");
     }
 
+    // 8b. Equivalent allowCallers rules with reordered types must not throw a false downgrade
+    const reorderedTypesScript = `
+      import { installNoEval } from ${JSON.stringify(indexUrl)};
+      Object.defineProperty(Array.prototype, "sort", {
+        value() { throw new Error("Array.prototype.sort must not be called"); },
+        configurable: true,
+        writable: true,
+      });
+      installNoEval({
+        allowCallers: [
+          { pattern: "node_modules/ajv/", types: ["eval", "function_constructor"] },
+        ],
+      });
+      const second = installNoEval({
+        allowCallers: [
+          { pattern: "node_modules/ajv/", types: ["function_constructor", "eval"] },
+        ],
+      });
+      if (!second.isLocked()) {
+        throw new Error("Expected second installNoEval call to return a locked handle");
+      }
+      console.log("REORDERED_ALLOW_CALLERS_OK");
+    `;
+    const reorderedRes = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", reorderedTypesScript],
+      { encoding: "utf8" },
+    );
+    expect(reorderedRes.status, reorderedRes.stderr).toBe(0);
+    expect(reorderedRes.stdout.trim()).toBe("REORDERED_ALLOW_CALLERS_OK");
+
     // 9. installNoEval({ auditMode: true }) while enforcing withNoEval scope is active throws loudly
     const activeEnforcingScript = `
       import { installNoEval, withNoEval, NoEvalViolationError } from ${JSON.stringify(indexUrl)};
