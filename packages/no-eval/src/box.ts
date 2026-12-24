@@ -15,6 +15,7 @@ import {
   captureSafeStackString,
   cloneArray,
   configsEqual,
+  createViolationStore,
   emitNoEvalViolationLog,
   type FeatureFlag,
   generateExecutionId,
@@ -27,15 +28,19 @@ import {
   registerBeforePermanentLockHook,
   resolveNoEvalConfig,
   type StackBoundaryFn,
-  safeArrayPush,
   safeCopyConfigWithAllowCallers,
   safeCreateNullProtoObject,
+  safeCreateSet,
   safeDefineOwnProperty,
   safeDefineOwnWritableProperty,
   safeFreeze,
   safeHasOwn,
+  safeSetAdd,
+  safeSetDelete,
   safeSetHas,
+  safeSetSize,
   safeSetToArray,
+  type ViolationStore,
 } from "./core.js";
 import type {
   NoEvalConfig,
@@ -53,6 +58,8 @@ function createAsyncScopeStore(
   config: ResolvedNoEvalConfig,
   trusted: boolean,
   parent?: AsyncScopeStore,
+  trustedExecutionId?: string,
+  suspendTrusted?: boolean,
 ): AsyncScopeStore {
   const store = safeCreateNullProtoObject();
   safeDefineOwnProperty(store, "protectedActive", true);
@@ -61,6 +68,12 @@ function createAsyncScopeStore(
   safeDefineOwnProperty(store, "trusted", trusted);
   if (parent !== undefined) {
     safeDefineOwnProperty(store, "parent", parent);
+  }
+  if (trustedExecutionId !== undefined) {
+    safeDefineOwnProperty(store, "trustedExecutionId", trustedExecutionId);
+  }
+  if (suspendTrusted === true) {
+    safeDefineOwnProperty(store, "suspendTrusted", true);
   }
   if (trusted) {
     // Reserve mutable `active` liveness revocation strictly for privileged
@@ -74,39 +87,176 @@ function createAsyncScopeStore(
   return safeFreeze(store) as unknown as AsyncScopeStore;
 }
 
-function getEffectiveProtectedStore(
+function walkStoreChain(
   store: AsyncScopeStore | undefined,
-): AsyncScopeStore | undefined {
+  visitor: (entry: AsyncScopeStore) => boolean,
+): void {
   let current = store;
   let depth = 0;
+  let visited: Set<AsyncScopeStore> | undefined;
   while (
     current &&
-    depth < 64 &&
     safeHasOwn(current, "protectedActive") &&
     current.protectedActive === true
   ) {
-    depth++;
-    const isTrusted =
-      safeHasOwn(current, "trusted") && current.trusted === true;
-    if (isTrusted) {
-      const isActive = safeHasOwn(current, "active") && current.active === true;
-      // Live runTrusted frame suspends protection; once exited (active=false),
-      // recover the enclosing protected parent store.
-      if (isActive) {
-        return undefined;
+    if (depth >= 64) {
+      visited ??= safeCreateSet<AsyncScopeStore>();
+      if (safeSetHas(visited, current)) {
+        return;
       }
-      current = safeHasOwn(current, "parent") ? current.parent : undefined;
-      continue;
+      safeSetAdd(visited, current);
     }
-    return current;
+    depth += 1;
+    if (visitor(current)) {
+      return;
+    }
+    current = safeHasOwn(current, "parent") ? current.parent : undefined;
   }
-  return undefined;
+}
+
+function walkProtectedStores(
+  store: AsyncScopeStore | undefined,
+  visitor: (protectedStore: AsyncScopeStore) => boolean,
+): void {
+  let trustedSuspended = false;
+  let firstSkippedId: string | undefined;
+  let extraSkippedIds: Set<string> | undefined;
+
+  walkStoreChain(store, (current) => {
+    if (
+      safeHasOwn(current, "suspendTrusted") &&
+      current.suspendTrusted === true
+    ) {
+      trustedSuspended = true;
+      return false;
+    }
+    if (safeHasOwn(current, "trusted") && current.trusted === true) {
+      if (
+        safeHasOwn(current, "active") &&
+        current.active === true &&
+        !trustedSuspended
+      ) {
+        const targetId =
+          safeHasOwn(current, "trustedExecutionId") &&
+          typeof current.trustedExecutionId === "string"
+            ? current.trustedExecutionId
+            : current.executionId;
+        if (firstSkippedId === undefined) {
+          firstSkippedId = targetId;
+        } else if (firstSkippedId !== targetId) {
+          extraSkippedIds ??= safeCreateSet<string>();
+          safeSetAdd(extraSkippedIds, targetId);
+        }
+      }
+      return false;
+    }
+    const isSkipped =
+      current.executionId === firstSkippedId ||
+      (extraSkippedIds !== undefined &&
+        safeSetHas(extraSkippedIds, current.executionId));
+    return !isSkipped && visitor(current);
+  });
+}
+
+function walkConfiguredStores(
+  store: AsyncScopeStore | undefined,
+  visitor: (configuredStore: AsyncScopeStore) => boolean,
+): void {
+  walkStoreChain(store, (current) => {
+    const isControlFrame =
+      (safeHasOwn(current, "trusted") && current.trusted === true) ||
+      (safeHasOwn(current, "suspendTrusted") &&
+        current.suspendTrusted === true);
+    return !isControlFrame && visitor(current);
+  });
+}
+
+function hasActiveTrustedFrame(store: AsyncScopeStore | undefined): boolean {
+  let found = false;
+  walkStoreChain(store, (current) => {
+    if (
+      safeHasOwn(current, "suspendTrusted") &&
+      current.suspendTrusted === true
+    ) {
+      return true;
+    }
+    if (
+      safeHasOwn(current, "trusted") &&
+      current.trusted === true &&
+      safeHasOwn(current, "active") &&
+      current.active === true
+    ) {
+      found = true;
+      return true;
+    }
+    return false;
+  });
+  return found;
+}
+
+function countActiveEnforcingIdsInChain(
+  store: AsyncScopeStore | undefined,
+  activeEnforcingIds: ReadonlySet<string>,
+): number {
+  let firstMatchedId: string | undefined;
+  let extraMatchedIds: Set<string> | undefined;
+  let count = 0;
+
+  walkStoreChain(store, (current) => {
+    const isControlFrame =
+      (safeHasOwn(current, "trusted") && current.trusted === true) ||
+      (safeHasOwn(current, "suspendTrusted") &&
+        current.suspendTrusted === true);
+    if (
+      !isControlFrame &&
+      safeSetHas(activeEnforcingIds, current.executionId)
+    ) {
+      if (firstMatchedId === undefined) {
+        firstMatchedId = current.executionId;
+        count += 1;
+      } else if (firstMatchedId !== current.executionId) {
+        extraMatchedIds ??= safeCreateSet<string>();
+        if (!safeSetHas(extraMatchedIds, current.executionId)) {
+          safeSetAdd(extraMatchedIds, current.executionId);
+          count += 1;
+        }
+      }
+    }
+    return false;
+  });
+  return count;
 }
 
 function isStoreEffectivelyProtected(
   store: AsyncScopeStore | undefined,
-): store is AsyncScopeStore {
-  return getEffectiveProtectedStore(store) !== undefined;
+): boolean {
+  let found = false;
+  walkProtectedStores(store, () => {
+    found = true;
+    return true;
+  });
+  return found;
+}
+
+function prepareStackTraceRank(mode: NoEvalPrepareStackTraceMode): number {
+  if (mode === "block") return 2;
+  if (mode === "sanitize") return 1;
+  return 0;
+}
+
+function isTypeEnabledInConfig(
+  config: ResolvedNoEvalConfig,
+  type: NoEvalViolationType,
+): boolean {
+  if (type === "webassembly") return config.blockWebAssembly;
+  if (type === "shadow_realm") return config.blockShadowRealm;
+  if (type === "timer_string_eval") {
+    return config.blockStringTimers;
+  }
+  if (type === "error_prepare_stack_trace") {
+    return config.prepareStackTrace === "block";
+  }
+  return true;
 }
 
 function readOwnConfigProp<K extends keyof NoEvalConfig>(
@@ -133,11 +283,13 @@ export class NoEvalBox {
 
   private config: ResolvedNoEvalConfig;
   private refCount = 0;
-  private enforcingRefCount = 0;
+  private activeEnforcingIds: Set<string> = safeCreateSet<string>();
   private generation = 0;
   private session: AppliedPatchSession | null = null;
   private patchFailures: string[] = [];
-  private violations: NoEvalViolation[] = [];
+  private violationStore: ViolationStore = createViolationStore(
+    MAX_STORED_VIOLATIONS,
+  );
 
   private constructor(config: ResolvedNoEvalConfig) {
     this.config = config;
@@ -199,7 +351,8 @@ export class NoEvalBox {
    */
   public static hasActiveEnforcingScopes(): boolean {
     return (
-      NoEvalBox.instance !== null && NoEvalBox.instance.enforcingRefCount > 0
+      NoEvalBox.instance !== null &&
+      safeSetSize(NoEvalBox.instance.activeEnforcingIds) > 0
     );
   }
 
@@ -231,11 +384,11 @@ export class NoEvalBox {
   }
 
   public getViolations(): readonly NoEvalViolation[] {
-    return cloneArray(this.violations);
+    return this.violationStore.getAll();
   }
 
   public clearViolations(): void {
-    this.violations.length = 0;
+    this.violationStore.clear();
   }
 
   public getPatchFailures(): readonly string[] {
@@ -323,9 +476,9 @@ export class NoEvalBox {
     }
 
     const isEnforcingScope = !resolvedScope.auditMode;
-    this.refCount++;
+    this.refCount += 1;
     if (isEnforcingScope) {
-      this.enforcingRefCount++;
+      safeSetAdd(this.activeEnforcingIds, executionId);
     }
     if (!isNoEvalLocked()) {
       if (this.refCount === 1) {
@@ -345,33 +498,41 @@ export class NoEvalBox {
           this.session?.restore();
           this.session = null;
           this.refCount = 0;
-          this.enforcingRefCount = 0;
+          this.activeEnforcingIds = safeCreateSet<string>();
           throw error;
         }
       } else if (this.session) {
-        // Lazily attach optional feature patches if a nested/concurrent scope
-        // requests a feature that wasn't enabled on the first activation.
-        if (resolvedScope.blockWebAssembly) {
-          this.session.ensureWebAssemblyPatched();
+        try {
+          if (isEnforcingScope && this.session.isTampered()) {
+            throw new Error(
+              "no-eval: shared runtime guards were modified while a scope was active; refusing to activate an enforcing scope",
+            );
+          }
+          // Lazily attach optional feature patches if a nested/concurrent scope
+          // requests a feature that wasn't enabled on the first activation.
+          if (resolvedScope.blockWebAssembly) {
+            this.session.ensureWebAssemblyPatched();
+          }
+          if (resolvedScope.blockShadowRealm) {
+            this.session.ensureShadowRealmPatched();
+          }
+          if (resolvedScope.blockStringTimers) {
+            this.session.ensureStringTimersPatched();
+          }
+          if (resolvedScope.prepareStackTrace !== "allow") {
+            this.session.ensureErrorPrepareStackTracePatched();
+          }
+          this.patchFailures = [...this.session.patchFailures];
+        } catch (error) {
+          this.refCount -= 1;
+          if (isEnforcingScope) {
+            safeSetDelete(this.activeEnforcingIds, executionId);
+          }
+          throw error;
         }
-        if (resolvedScope.blockShadowRealm) {
-          this.session.ensureShadowRealmPatched();
-        }
-        if (resolvedScope.blockStringTimers) {
-          this.session.ensureStringTimersPatched();
-        }
-        if (resolvedScope.prepareStackTrace !== "allow") {
-          this.session.ensureErrorPrepareStackTracePatched();
-        }
-        this.patchFailures = [...this.session.patchFailures];
       }
     }
 
-    const store: AsyncScopeStore = createAsyncScopeStore(
-      executionId,
-      resolvedScope,
-      false,
-    );
     const handleGeneration = this.generation;
     let deactivated = false;
 
@@ -386,6 +547,12 @@ export class NoEvalBox {
     return {
       run: <T>(fn: () => T): T => {
         assertHandleValid();
+        const store = createAsyncScopeStore(
+          executionId,
+          resolvedScope,
+          false,
+          als.getStore(),
+        );
         return als.run(store, fn);
       },
       runTrusted: <T>(fn: () => T): T => {
@@ -399,6 +566,7 @@ export class NoEvalBox {
           current.config,
           true,
           current,
+          executionId,
         );
         try {
           return als.run(trustedStore, fn);
@@ -417,6 +585,7 @@ export class NoEvalBox {
           current.config,
           true,
           current,
+          executionId,
         );
         try {
           return await als.run(trustedStore, fn);
@@ -428,13 +597,13 @@ export class NoEvalBox {
         if (deactivated) return;
         deactivated = true;
         if (handleGeneration !== this.generation) return;
-        this.refCount--;
-        if (isEnforcingScope && this.enforcingRefCount > 0) {
-          this.enforcingRefCount--;
+        this.refCount -= 1;
+        if (isEnforcingScope) {
+          safeSetDelete(this.activeEnforcingIds, executionId);
         }
         if (this.refCount <= 0) {
           this.refCount = 0;
-          this.enforcingRefCount = 0;
+          this.activeEnforcingIds = safeCreateSet<string>();
           if (!isNoEvalLocked() && this.session) {
             this.session.restore();
             this.session = null;
@@ -450,13 +619,13 @@ export class NoEvalBox {
    * Never affects permanent `installNoEval()` lockdown.
    */
   public forceDeactivate(): void {
-    this.generation++;
+    this.generation += 1;
     if (!isNoEvalLocked() && this.session) {
       this.session.restore();
       this.session = null;
     }
     this.refCount = 0;
-    this.enforcingRefCount = 0;
+    this.activeEnforcingIds = safeCreateSet<string>();
   }
 
   private createController(
@@ -464,6 +633,26 @@ export class NoEvalBox {
   ): PatchController {
     const box = this;
     let inCallback = false;
+    const isStoreBlocking = (
+      s: AsyncScopeStore,
+      type: NoEvalViolationType,
+      boundaryFn?: StackBoundaryFn,
+    ): boolean =>
+      !s.config.auditMode &&
+      isTypeEnabledInConfig(s.config, type) &&
+      !safeSetHas(s.config.excludeViolationTypes, type) &&
+      !isAllowedByCaller(type, s.config.allowCallers, boundaryFn);
+
+    const isStoreAuditing = (
+      s: AsyncScopeStore,
+      type: NoEvalViolationType,
+      boundaryFn?: StackBoundaryFn,
+    ): boolean =>
+      s.config.auditMode &&
+      isTypeEnabledInConfig(s.config, type) &&
+      !safeSetHas(s.config.excludeViolationTypes, type) &&
+      !isAllowedByCaller(type, s.config.allowCallers, boundaryFn);
+
     return {
       isActive(): boolean {
         return box.refCount > 0;
@@ -472,61 +661,113 @@ export class NoEvalBox {
         type: NoEvalViolationType,
         boundaryFn?: StackBoundaryFn,
       ): boolean {
-        const store = als.getStore();
-        if (!isStoreEffectivelyProtected(store)) {
+        let blocked = false;
+        walkProtectedStores(als.getStore(), (s) => {
+          if (isStoreBlocking(s, type, boundaryFn)) {
+            blocked = true;
+            return true;
+          }
           return false;
-        }
-        if (store.config.auditMode) {
-          return false;
-        }
-        if (safeSetHas(store.config.excludeViolationTypes, type)) {
-          return false;
-        }
-        if (isAllowedByCaller(type, store.config.allowCallers, boundaryFn)) {
-          return false;
-        }
-        return true;
+        });
+        return blocked;
       },
       shouldAudit(
         type: NoEvalViolationType,
         boundaryFn?: StackBoundaryFn,
       ): boolean {
-        const store = als.getStore();
-        if (!isStoreEffectivelyProtected(store)) {
+        let blocked = false;
+        let audited = false;
+        walkProtectedStores(als.getStore(), (s) => {
+          if (isStoreBlocking(s, type, boundaryFn)) {
+            blocked = true;
+            return true;
+          }
+          if (isStoreAuditing(s, type, boundaryFn)) {
+            audited = true;
+          }
           return false;
-        }
-        if (!store.config.auditMode) {
-          return false;
-        }
-        if (safeSetHas(store.config.excludeViolationTypes, type)) {
-          return false;
-        }
-        if (isAllowedByCaller(type, store.config.allowCallers, boundaryFn)) {
-          return false;
-        }
-        return true;
+        });
+        return !blocked && audited;
       },
       isFeatureEnabled(feature: FeatureFlag): boolean {
-        const store = als.getStore();
-        if (
-          !store ||
-          !safeHasOwn(store, "protectedActive") ||
-          store.protectedActive !== true
-        ) {
+        let enabled = false;
+        walkConfiguredStores(als.getStore(), (s) => {
+          if (s.config[feature]) {
+            enabled = true;
+            return true;
+          }
           return false;
-        }
-        return store.config[feature];
+        });
+        return enabled;
       },
       getPrepareStackTraceMode(): NoEvalPrepareStackTraceMode {
-        const store = als.getStore();
-        if (
-          !store ||
-          !safeHasOwn(store, "protectedActive") ||
-          store.protectedActive !== true
-        ) {
-          return "allow";
+        let strictest: NoEvalPrepareStackTraceMode = "allow";
+        walkConfiguredStores(als.getStore(), (s) => {
+          const candidate = s.config.prepareStackTrace;
+          if (
+            prepareStackTraceRank(candidate) > prepareStackTraceRank(strictest)
+          ) {
+            strictest = candidate;
+            if (strictest === "block") {
+              return true;
+            }
+          }
+          return false;
+        });
+        return strictest;
+      },
+      shouldSanitizePrepareStackTrace(boundaryFn?: StackBoundaryFn): boolean {
+        let sanitize = false;
+        walkProtectedStores(als.getStore(), (s) => {
+          if (
+            s.config.prepareStackTrace === "sanitize" &&
+            !s.config.auditMode &&
+            !safeSetHas(
+              s.config.excludeViolationTypes,
+              "error_prepare_stack_trace",
+            ) &&
+            !isAllowedByCaller(
+              "error_prepare_stack_trace",
+              s.config.allowCallers,
+              boundaryFn,
+            )
+          ) {
+            sanitize = true;
+            return true;
+          }
+          return false;
+        });
+        return sanitize;
+      },
+      isOptOutActive(): boolean {
+        return hasActiveTrustedFrame(als.getStore());
+      },
+      runWithoutOptOut<T>(fn: () => T): T {
+        const current = als.getStore();
+        if (!current || !hasActiveTrustedFrame(current)) {
+          return fn();
         }
-        return store.config.prepareStackTrace;
+        const suspendedStore = createAsyncScopeStore(
+          current.executionId,
+          current.config,
+          false,
+          current,
+          undefined,
+          true,
+        );
+        return als.run(suspendedStore, fn);
+      },
+      hasConcurrentEnforcingScope(): boolean {
+        const totalEnforcing = safeSetSize(box.activeEnforcingIds);
+        if (totalEnforcing === 0) {
+          return false;
+        }
+        return (
+          countActiveEnforcingIdsInChain(
+            als.getStore(),
+            box.activeEnforcingIds,
+          ) < totalEnforcing
+        );
       },
       recordViolation(
         type: NoEvalViolationType,
@@ -534,30 +775,45 @@ export class NoEvalBox {
         message: string,
         meta?: RecordViolationMeta,
       ): NoEvalViolation {
-        const store = als.getStore();
-        const activeConfig = store?.config ?? box.config;
+        const rawStore = als.getStore();
+        let matchedStore: AsyncScopeStore | undefined;
+        let firstProtectedStore: AsyncScopeStore | undefined;
+        const targetMode = meta?.mode;
+        walkProtectedStores(rawStore, (s) => {
+          firstProtectedStore ??= s;
+          if (
+            (targetMode === "block" &&
+              isStoreBlocking(s, type, meta?.boundaryFn)) ||
+            (targetMode === "audit" &&
+              isStoreAuditing(s, type, meta?.boundaryFn))
+          ) {
+            matchedStore = s;
+            return true;
+          }
+          return false;
+        });
+        const attributionStore =
+          matchedStore ?? firstProtectedStore ?? rawStore;
+        const activeConfig = attributionStore?.config ?? box.config;
         const caller = captureImmediateCaller(meta?.boundaryFn);
         const isEmptyProbe =
           meta !== undefined &&
           safeHasOwn(meta, "emptyProbe") &&
           meta.emptyProbe === true;
-        const violation: NoEvalViolation = {
+        const violation = box.violationStore.record({
           timestamp: getSafeTimestamp(),
           type,
           path,
           message,
           ...(caller !== undefined ? { caller } : {}),
           stack: captureSafeStackString(),
-          ...(store?.executionId !== undefined
-            ? { executionId: store.executionId }
+          ...(attributionStore?.executionId !== undefined
+            ? { executionId: attributionStore.executionId }
             : {}),
           ...(isEmptyProbe ? { emptyProbe: true } : {}),
-        };
-        if (box.violations.length < MAX_STORED_VIOLATIONS) {
-          safeArrayPush(box.violations, violation);
-        }
+        });
         const mode: "block" | "audit" =
-          meta?.mode ?? (activeConfig.auditMode ? "audit" : "block");
+          targetMode ?? (activeConfig.auditMode ? "audit" : "block");
         const callback = activeConfig.onViolation;
         // Emit logs and run user callbacks OUTSIDE `runTrusted()` so attacker
         // hooks on `process.stderr.write` or re-entrant callbacks NEVER execute
